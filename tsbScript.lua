@@ -3,26 +3,30 @@ local RunService = game:GetService("RunService")
 local UIS        = game:GetService("UserInputService")
 local VIM        = game:GetService("VirtualInputManager")
 local RS         = game:GetService("ReplicatedStorage")
-local GuiService = game:GetService("GuiService")
 
 local lp      = Players.LocalPlayer
 local State   = { Running = false, Ult = false, UltActive = false }
 local Hopping = false
-local guiFrame -- assigned when the GUI is built
 
 local CFG = {
-    Range          = 500,
-    Offset         = CFrame.new(0, -6, 0) * CFrame.Angles(math.rad(90), 0, 0), -- under the target, facing up
-    ClicksPerFrame = 3,        -- M1s per Heartbeat; lower if you lag or get kicked
-    Moves = {                  -- FILL: cooldowns (seconds) per slot, current patch
-        [Enum.KeyCode.One]   = 6,
-        [Enum.KeyCode.Three] = 10,
-        [Enum.KeyCode.Four]  = 12,
+    Range = 500,
+    Speed = 0.01,              -- seconds between move-press cycles (editable in the GUI)
+    Mode  = "Behind",          -- Behind / Top / Below (selectable in the GUI)
+    Moves = {                  -- slot = cooldown in seconds; 0 = press every cycle
+        [Enum.KeyCode.Three] = 0,   -- FILL: add other slots here, e.g. [Enum.KeyCode.One] = 6
     },
+}
+
+-- where you sit relative to the target for each mode
+local Modes = {
+    Behind = CFrame.new(0, 0, 3.2),
+    Top    = CFrame.new(0, 6, 0) * CFrame.Angles(math.rad(-90), 0, 0),  -- above, facing down
+    Below  = CFrame.new(0, -6, 0) * CFrame.Angles(math.rad(90), 0, 0),  -- under, facing up
 }
 
 local Ult = {
     Key        = Enum.KeyCode.G,   -- FILL: confirm ult key
+    AutoTwo    = true,             -- script presses 2 itself after G
     PressDelay = 0.4,              -- wait after G before pressing 2
     HopDelay   = 0.12,
     Behind     = CFrame.new(0, 0, 3),
@@ -59,20 +63,6 @@ local function livePlayers()
         if p ~= lp and h and r and h.Health > 0 then table.insert(list, r) end
     end
     return list
-end
-
-local function mouseOverGui()
-    if not guiFrame then return false end
-    local m = UIS:GetMouseLocation() - GuiService:GetGuiInset()
-    local p, s = guiFrame.AbsolutePosition, guiFrame.AbsoluteSize
-    return m.X >= p.X and m.X <= p.X + s.X and m.Y >= p.Y and m.Y <= p.Y + s.Y
-end
-
-local function click()
-    if mouseOverGui() then return end          -- never click the GUI itself
-    local m = UIS:GetMouseLocation()
-    VIM:SendMouseButtonEvent(m.X, m.Y, 0, true, game, 0)
-    VIM:SendMouseButtonEvent(m.X, m.Y, 0, false, game, 0)
 end
 
 local function tap(key)
@@ -127,18 +117,21 @@ local function hopAndVoid()
     if State.Running then ensureSuiryu() end
 end
 
--- meter full: G, then 2, then hop
+-- meter full: press G, then 2, then hop
 local function runUlt()
     State.Ult = true
     tap(Ult.Key)
     State.UltActive = true
-    task.wait(Ult.PressDelay)
-    if not State.Running then State.Ult, State.UltActive = false, false return end
-    tap(Enum.KeyCode.Two)
-    hopAndVoid()
+    if Ult.AutoTwo then
+        task.wait(Ult.PressDelay)
+        if not State.Running then State.Ult, State.UltActive = false, false return end
+        tap(Enum.KeyCode.Two)
+        hopAndVoid()
+    end
+    -- AutoTwo off: the input hook below starts the hop when you press 2 yourself
 end
 
--- manual play: G marks the ult as active, 2 while active starts the hop
+-- manual play: G arms the ult, 2 while armed starts the hop
 UIS.InputBegan:Connect(function(input)
     if not State.Running then return end
     if input.KeyCode == Ult.Key and ultReady() then
@@ -152,7 +145,7 @@ lp.CharacterAdded:Connect(function()
     State.Ult, State.UltActive, Hopping = false, false, false
 end)
 
--- follow target (under it)
+-- follow target using the selected mode
 RunService.Heartbeat:Connect(function()
     if not State.Running or State.Ult then return end
     local root = getRoot()
@@ -160,22 +153,25 @@ RunService.Heartbeat:Connect(function()
     local t = getTarget(root)
     local thrp = t and t:FindFirstChild("HumanoidRootPart")
     if thrp then
-        root.CFrame = thrp.CFrame * CFG.Offset
+        root.CFrame = thrp.CFrame * Modes[CFG.Mode]
         root.AssemblyLinearVelocity = Vector3.zero
     end
 end)
 
--- M1 spam + moves on cooldown
-local nextUse = {}
-RunService.Heartbeat:Connect(function()
-    if not State.Running or State.Ult then return end
-    for _ = 1, CFG.ClicksPerFrame do click() end
-    local now = os.clock()
-    for key, cd in pairs(CFG.Moves) do
-        if now >= (nextUse[key] or 0) then
-            tap(key)
-            nextUse[key] = now + cd
+-- move presses (no autoclicker): keys only, paced by CFG.Speed
+task.spawn(function()
+    local nextUse = {}
+    while true do
+        if State.Running and not State.Ult then
+            local now = os.clock()
+            for key, cd in pairs(CFG.Moves) do
+                if now >= (nextUse[key] or 0) then
+                    tap(key)
+                    nextUse[key] = now + cd
+                end
+            end
         end
+        task.wait(CFG.Speed)
     end
 end)
 
@@ -215,12 +211,11 @@ gui.DisplayOrder = 999
 gui.Parent = (gethui and gethui()) or game:GetService("CoreGui")
 
 local frame = Instance.new("Frame")
-frame.Size = UDim2.fromOffset(190, 92)
-frame.Position = UDim2.new(0, 20, 0.5, -46)
+frame.Size = UDim2.fromOffset(210, 156)
+frame.Position = UDim2.new(0, 20, 0.5, -78)
 frame.BackgroundColor3 = Color3.fromRGB(24, 24, 28)
 frame.BorderSizePixel = 0
 frame.Parent = gui
-guiFrame = frame
 Instance.new("UICorner", frame).CornerRadius = UDim.new(0, 8)
 
 local bar = Instance.new("Frame")
@@ -240,9 +235,68 @@ title.Font = Enum.Font.GothamBold
 title.TextSize = 13
 title.Parent = bar
 
+-- mode selector: Behind / Top / Below
+local modeNames = { "Behind", "Top", "Below" }
+local modeButtons = {}
+local function refreshModes()
+    for name, b in pairs(modeButtons) do
+        local on = CFG.Mode == name
+        b.BackgroundColor3 = on and Color3.fromRGB(70, 110, 220) or Color3.fromRGB(44, 44, 52)
+    end
+end
+
+for i, name in ipairs(modeNames) do
+    local b = Instance.new("TextButton")
+    b.Size = UDim2.fromOffset(60, 24)
+    b.Position = UDim2.fromOffset(10 + (i - 1) * 64, 36)
+    b.TextColor3 = Color3.new(1, 1, 1)
+    b.Font = Enum.Font.GothamBold
+    b.TextSize = 12
+    b.Text = name
+    b.Parent = frame
+    Instance.new("UICorner", b).CornerRadius = UDim.new(0, 5)
+    b.MouseButton1Click:Connect(function()
+        CFG.Mode = name
+        refreshModes()
+    end)
+    modeButtons[name] = b
+end
+refreshModes()
+
+-- speed textbox
+local speedLabel = Instance.new("TextLabel")
+speedLabel.Size = UDim2.fromOffset(80, 24)
+speedLabel.Position = UDim2.fromOffset(10, 68)
+speedLabel.BackgroundTransparency = 1
+speedLabel.Text = "Speed (sec)"
+speedLabel.TextColor3 = Color3.fromRGB(200, 200, 210)
+speedLabel.Font = Enum.Font.Gotham
+speedLabel.TextSize = 12
+speedLabel.TextXAlignment = Enum.TextXAlignment.Left
+speedLabel.Parent = frame
+
+local speedBox = Instance.new("TextBox")
+speedBox.Size = UDim2.fromOffset(100, 24)
+speedBox.Position = UDim2.fromOffset(100, 68)
+speedBox.BackgroundColor3 = Color3.fromRGB(44, 44, 52)
+speedBox.TextColor3 = Color3.new(1, 1, 1)
+speedBox.PlaceholderText = "0.01"
+speedBox.Text = tostring(CFG.Speed)
+speedBox.ClearTextOnFocus = false
+speedBox.Font = Enum.Font.Gotham
+speedBox.TextSize = 12
+speedBox.Parent = frame
+Instance.new("UICorner", speedBox).CornerRadius = UDim.new(0, 5)
+
+speedBox.FocusLost:Connect(function()
+    local n = tonumber(speedBox.Text)
+    if n then CFG.Speed = math.clamp(n, 0.001, 5) end
+    speedBox.Text = tostring(CFG.Speed)
+end)
+
 local btn = Instance.new("TextButton")
 btn.Size = UDim2.new(1, -20, 0, 32)
-btn.Position = UDim2.fromOffset(10, 36)
+btn.Position = UDim2.fromOffset(10, 100)
 btn.BackgroundColor3 = Color3.fromRGB(46, 160, 90)
 btn.TextColor3 = Color3.new(1, 1, 1)
 btn.Font = Enum.Font.GothamBold
@@ -253,7 +307,7 @@ Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 6)
 
 local status = Instance.new("TextLabel")
 status.Size = UDim2.new(1, 0, 0, 16)
-status.Position = UDim2.fromOffset(0, 72)
+status.Position = UDim2.fromOffset(0, 136)
 status.BackgroundTransparency = 1
 status.Text = "idle"
 status.TextColor3 = Color3.fromRGB(150, 150, 160)
@@ -297,5 +351,6 @@ UIS.InputBegan:Connect(function(i, gp)
 end)
 
 RunService.Heartbeat:Connect(function()
-    status.Text = not State.Running and "idle" or (State.Ult and "ult" or "farming")
+    status.Text = not State.Running and "idle"
+        or (State.Ult and "ult" or ("farming - " .. CFG.Mode))
 end)

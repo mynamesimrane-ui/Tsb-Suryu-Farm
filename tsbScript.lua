@@ -11,20 +11,26 @@ local lp = Players.LocalPlayer
 local State = { Running = false }
 local Hopping = false
 local Kills, Elapsed = 0, 0
-local currentTarget
+local currentTarget, targetHP, lastDamageAt = nil, 0, 0
+local Blacklist = setmetatable({}, { __mode = "k" })   -- targets skipped for a while after getting stuck
 local guiFrame
 local UI = {}
 
 local CFG = {
-    Range       = 500,
+    Range       = 500,          -- only used when picking a NEW target; a locked target is never dropped for range
     Speed       = 0,            -- seconds between cycles; any number, 0 = every frame
+    Burst       = 5,            -- full press rounds (M1 + keys) sent every cycle
     Mode        = "Behind",     -- Behind / Top / Below
-    Invisible   = true,         -- local-only avatar hide
+    TargetMode  = "Auto",       -- Auto (low HP first, else nearest) / Nearest / Lowest HP
+    LowPct      = 0.5,          -- Auto: a player at or below this fraction of max health counts as "low"
+    StuckTime   = 8,            -- drop a target that takes no damage for this many seconds (0 = never drop)
+    Humanize    = false,        -- small random timing jitter on presses
+    Invisible   = true,         -- local-only avatar hide (others still see you)
     Press = {                   -- any character: these are just hotbar slots + M1 + ult key
         M1 = true, One = true, Two = true, Three = true, Four = true, G = true,
     },
 
-    AutoHopLow  = true,         -- hop when the server has fewer than MinPlayers
+    AutoHopLow  = false,        -- hop when the server has fewer than MinPlayers (off by default)
     MinPlayers  = 5,
     HopOnStaff  = true,
 
@@ -62,19 +68,41 @@ local function getRoot()
     return c and c:FindFirstChild("HumanoidRootPart")
 end
 
-local function getTarget(root)
-    local best, bestDist = nil, CFG.Range
+-- alive = still a living character in the world (used to decide when the kill is done)
+local function alive(c)
+    local hum = c and c:FindFirstChildOfClass("Humanoid")
+    local hrp = c and c:FindFirstChild("HumanoidRootPart")
+    return hum ~= nil and hrp ~= nil and hum.Health > 0 and c.Parent ~= nil
+end
+
+-- canPick = allowed to become a NEW target
+local function canPick(c)
+    return alive(c)
+        and not c:FindFirstChildOfClass("ForceField")
+        and (Blacklist[c] or 0) < os.clock()
+end
+
+-- pick a new target. Auto: lowest-health "low" player first, otherwise nearest.
+local function pickTarget(root)
+    local nearest, nearestD = nil, math.huge
+    local low, lowHP = nil, math.huge
+    local lowest, lowestHP = nil, math.huge
     for _, p in ipairs(Players:GetPlayers()) do
         local c = p.Character
-        local hum = c and c:FindFirstChildOfClass("Humanoid")
-        local hrp = c and c:FindFirstChild("HumanoidRootPart")
-        if p ~= lp and hum and hrp and hum.Health > 0
-           and not c:FindFirstChildOfClass("ForceField") then
-            local d = (hrp.Position - root.Position).Magnitude
-            if d < bestDist then best, bestDist = c, d end
+        if p ~= lp and canPick(c) then
+            local d = (c.HumanoidRootPart.Position - root.Position).Magnitude
+            if d <= CFG.Range then
+                local hum = c:FindFirstChildOfClass("Humanoid")
+                if d < nearestD then nearest, nearestD = c, d end
+                if hum.Health < lowestHP then lowest, lowestHP = c, hum.Health end
+                local pct = hum.Health / math.max(hum.MaxHealth, 1)
+                if pct <= CFG.LowPct and hum.Health < lowHP then low, lowHP = c, hum.Health end
+            end
         end
     end
-    return best
+    if CFG.TargetMode == "Nearest" then return nearest end
+    if CFG.TargetMode == "Lowest HP" then return lowest end
+    return low or nearest
 end
 
 local function tap(key)
@@ -106,6 +134,14 @@ local function watch(char)
             updateKills()
         end
     end)
+end
+
+local function lock(c)
+    currentTarget = c
+    local hum = c:FindFirstChildOfClass("Humanoid")
+    targetHP = hum and hum.Health or 0
+    lastDamageAt = os.clock()
+    watch(c)
 end
 
 -- server hop
@@ -169,35 +205,58 @@ task.spawn(function()
     for _, p in ipairs(Players:GetPlayers()) do checkStaff(p) end
 end)
 
--- farm loops
+-- follow loop: lock one target and stay on it until it is DEAD (or it leaves / gets stuck), then pick the next
 RunService.Heartbeat:Connect(function()
     if not State.Running or Hopping then return end
     local root = getRoot()
     if not root then return end
-    local t = getTarget(root)
-    local thrp = t and t:FindFirstChild("HumanoidRootPart")
+
+    if currentTarget and not alive(currentTarget) then currentTarget = nil end   -- kill finished (or they left)
+
+    if currentTarget then
+        -- progress check: drop a target that takes no damage for StuckTime seconds
+        local hum = currentTarget:FindFirstChildOfClass("Humanoid")
+        if hum then
+            if hum.Health < targetHP then
+                targetHP, lastDamageAt = hum.Health, os.clock()
+            elseif hum.Health > targetHP then
+                targetHP = hum.Health                 -- they healed; keep going
+            end
+        end
+        if CFG.StuckTime > 0 and os.clock() - lastDamageAt > CFG.StuckTime then
+            Blacklist[currentTarget] = os.clock() + 15
+            currentTarget = nil
+        end
+    end
+
+    if not currentTarget then
+        local t = pickTarget(root)
+        if t then lock(t) end
+    end
+
+    local thrp = currentTarget and currentTarget:FindFirstChild("HumanoidRootPart")
     if thrp then
-        if t ~= currentTarget then currentTarget = t watch(t) end
         root.CFrame = thrp.CFrame * Modes[CFG.Mode]
         root.AssemblyLinearVelocity = Vector3.zero
-    else
-        currentTarget = nil
     end
 end)
 
+-- spam loop
 task.spawn(function()
     while true do
         if State.Running and not Hopping then
-            if CFG.Press.M1 then click() end
-            for _, name in ipairs(KeyOrder) do
-                if CFG.Press[name] then tap(KeyMap[name]) end
+            for _ = 1, CFG.Burst do
+                if CFG.Press.M1 then click() end
+                for _, name in ipairs(KeyOrder) do
+                    if CFG.Press[name] then tap(KeyMap[name]) end
+                end
             end
         end
-        task.wait(CFG.Speed)    -- 0 = once per frame, no clamp
+        task.wait(CFG.Speed + (CFG.Humanize and math.random() * 0.03 or 0))
     end
 end)
 
--- hop when the server is too empty
+-- hop when the server is too empty (only if enabled)
 task.spawn(function()
     task.wait(10)
     while true do
@@ -364,12 +423,13 @@ local function addSelect(page, text, opts, default, cb)
     }, r)
     make("UIListLayout", { FillDirection = Enum.FillDirection.Horizontal, Padding = UDim.new(0, 4) }, holder)
     local btns = {}
+    local w = math.floor((186 - 4 * (#opts - 1)) / #opts)
     local function refresh(sel)
         for n, b in pairs(btns) do b.BackgroundColor3 = (n == sel) and theme.accent or theme.bg end
     end
     for _, o in ipairs(opts) do
         local b = make("TextButton", {
-            Size = UDim2.fromOffset(58, 22), BackgroundColor3 = theme.bg, Text = o, TextColor3 = theme.text,
+            Size = UDim2.fromOffset(w, 22), BackgroundColor3 = theme.bg, Text = o, TextColor3 = theme.text,
             Font = Enum.Font.GothamBold, TextSize = 11, AutoButtonColor = false,
         }, holder)
         round(b, 5)
@@ -420,8 +480,23 @@ end
 -- Farm
 farmSet = addToggle(pFarm, "Auto Farm", false, function(v) setRunning(v, true) end)
 addSelect(pFarm, "Position", { "Behind", "Top", "Below" }, CFG.Mode, function(v) CFG.Mode = v end)
+addSelect(pFarm, "Target", { "Auto", "Nearest", "Lowest HP" }, CFG.TargetMode, function(v)
+    CFG.TargetMode = v
+    currentTarget = nil          -- re-pick under the new rule
+end)
+addBox(pFarm, "Low HP below (%)", math.floor(CFG.LowPct * 100), function(t)
+    local p = num(t, CFG.LowPct * 100, 1)
+    CFG.LowPct = math.min(p, 100) / 100
+    return math.floor(CFG.LowPct * 100)
+end)
+addBox(pFarm, "Drop if no dmg (sec)", CFG.StuckTime, function(t) CFG.StuckTime = num(t, CFG.StuckTime, 0) return CFG.StuckTime end)
 addBox(pFarm, "Range (studs)", CFG.Range, function(t) CFG.Range = num(t, CFG.Range, 1) return CFG.Range end)
 addBox(pFarm, "Speed (sec)", CFG.Speed, function(t) CFG.Speed = num(t, CFG.Speed, 0) return CFG.Speed end)
+addBox(pFarm, "Burst (rounds/cycle)", CFG.Burst, function(t)
+    CFG.Burst = math.clamp(math.floor(num(t, CFG.Burst, 1)), 1, 50)   -- capped so the client doesn't freeze
+    return CFG.Burst
+end)
+UI.target = addLabel(pFarm, "Target: none")
 UI.kills  = addLabel(pFarm, "Kills: 0")
 UI.time   = addLabel(pFarm, "Time: 00:00   |   Kills/hr: 0")
 UI.status = addLabel(pFarm, "Status: idle")
@@ -433,7 +508,8 @@ addToggle(pCombat, "Move 2", CFG.Press.Two, function(v) CFG.Press.Two = v end)
 addToggle(pCombat, "Move 3", CFG.Press.Three, function(v) CFG.Press.Three = v end)
 addToggle(pCombat, "Move 4", CFG.Press.Four, function(v) CFG.Press.Four = v end)
 addToggle(pCombat, "Spam G (ult)", CFG.Press.G, function(v) CFG.Press.G = v end)
-addToggle(pCombat, "Hide my avatar (local)", CFG.Invisible, function(v) CFG.Invisible = v end)
+addToggle(pCombat, "Humanize timing", CFG.Humanize, function(v) CFG.Humanize = v end)
+addToggle(pCombat, "Hide my avatar (local only)", CFG.Invisible, function(v) CFG.Invisible = v end)
 
 -- Server
 addToggle(pServer, "Hop when staff joins", CFG.HopOnStaff, function(v) CFG.HopOnStaff = v end)
@@ -450,6 +526,7 @@ addButton(pServer, "Hop to another server now", function() serverHop("manual") e
 addLabel(pInfo, "RightControl: start / stop farm")
 addLabel(pInfo, "RightShift: hide / show hub")
 addLabel(pInfo, "Works with any TSB character")
+addLabel(pInfo, "Finishes each target before the next one")
 addLabel(pInfo, "Kills = deaths of your locked target")
 
 showPage("Farm")
@@ -487,6 +564,12 @@ task.spawn(function()
         local perHr = Elapsed > 0 and math.floor(Kills / (Elapsed / 3600)) or 0
         if UI.time then UI.time.Text = ("Time: %02d:%02d   |   Kills/hr: %d"):format(m, s, perHr) end
         if UI.players then UI.players.Text = "Players: " .. #Players:GetPlayers() end
+        if UI.target then
+            local hum = currentTarget and currentTarget:FindFirstChildOfClass("Humanoid")
+            UI.target.Text = hum
+                and ("Target: %s  (%d/%d HP)"):format(currentTarget.Name, math.floor(hum.Health), math.floor(hum.MaxHealth))
+                or "Target: none"
+        end
         task.wait(1)
     end
 end)
@@ -497,6 +580,5 @@ if env.HubAutoStart then
     env.HubAutoStart = nil
     task.delay(6, function()
         setRunning(true)
-        farmSet(true, true)
     end)
 end

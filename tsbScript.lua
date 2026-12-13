@@ -3,17 +3,23 @@ local RunService = game:GetService("RunService")
 local UIS        = game:GetService("UserInputService")
 local VIM        = game:GetService("VirtualInputManager")
 local RS         = game:GetService("ReplicatedStorage")
+local GuiService = game:GetService("GuiService")
 
 local lp      = Players.LocalPlayer
 local State   = { Running = false, Ult = false, UltActive = false }
 local Hopping = false
+local guiFrame -- assigned when the GUI is built
 
 local CFG = {
     Range = 500,
-    Speed = 0.01,              -- seconds between move-press cycles (editable in the GUI)
+    Speed = 0.01,              -- seconds between press cycles (editable in the GUI)
     Mode  = "Behind",          -- Behind / Top / Below (selectable in the GUI)
-    Moves = {                  -- slot = cooldown in seconds; 0 = press every cycle
-        [Enum.KeyCode.Three] = 0,   -- FILL: add other slots here, e.g. [Enum.KeyCode.One] = 6
+    M1    = true,              -- M1 click every cycle
+    Moves = {                  -- slot = cooldown in seconds. FILL: real cooldowns for the current patch
+        [Enum.KeyCode.One]   = 6,
+        [Enum.KeyCode.Two]   = 8,
+        [Enum.KeyCode.Three] = 10,
+        [Enum.KeyCode.Four]  = 12,
     },
 }
 
@@ -25,7 +31,7 @@ local Modes = {
 }
 
 local Ult = {
-    Key        = Enum.KeyCode.G,   -- FILL: confirm ult key
+    Key        = Enum.KeyCode.G,   -- ult key
     AutoTwo    = true,             -- script presses 2 itself after G
     PressDelay = 0.4,              -- wait after G before pressing 2
     HopDelay   = 0.12,
@@ -68,6 +74,18 @@ end
 local function tap(key)
     VIM:SendKeyEvent(true, key, false, game)
     VIM:SendKeyEvent(false, key, false, game)
+end
+
+-- M1 at the real cursor; skipped while the mouse is over the GUI so STOP stays clickable
+local function click()
+    local m = UIS:GetMouseLocation()
+    if guiFrame then
+        local g = m - GuiService:GetGuiInset()
+        local p, s = guiFrame.AbsolutePosition, guiFrame.AbsoluteSize
+        if g.X >= p.X and g.X <= p.X + s.X and g.Y >= p.Y and g.Y <= p.Y + s.Y then return end
+    end
+    VIM:SendMouseButtonEvent(m.X, m.Y, 0, true, game, 0)
+    VIM:SendMouseButtonEvent(m.X, m.Y, 0, false, game, 0)
 end
 
 -- FILL: ult meter. Return true when full.
@@ -158,11 +176,12 @@ RunService.Heartbeat:Connect(function()
     end
 end)
 
--- move presses (no autoclicker): keys only, paced by CFG.Speed
+-- M1 + moves 1/2/3/4, paced by CFG.Speed
 task.spawn(function()
     local nextUse = {}
     while true do
         if State.Running and not State.Ult then
+            if CFG.M1 then click() end
             local now = os.clock()
             for key, cd in pairs(CFG.Moves) do
                 if now >= (nextUse[key] or 0) then
@@ -175,7 +194,7 @@ task.spawn(function()
     end
 end)
 
--- auto Suiryu + auto ult
+-- auto Suiryu + auto ult (G)
 task.spawn(function()
     while true do
         if State.Running and not State.Ult then
@@ -216,6 +235,7 @@ frame.Position = UDim2.new(0, 20, 0.5, -78)
 frame.BackgroundColor3 = Color3.fromRGB(24, 24, 28)
 frame.BorderSizePixel = 0
 frame.Parent = gui
+guiFrame = frame
 Instance.new("UICorner", frame).CornerRadius = UDim.new(0, 8)
 
 local bar = Instance.new("Frame")
@@ -240,8 +260,7 @@ local modeNames = { "Behind", "Top", "Below" }
 local modeButtons = {}
 local function refreshModes()
     for name, b in pairs(modeButtons) do
-        local on = CFG.Mode == name
-        b.BackgroundColor3 = on and Color3.fromRGB(70, 110, 220) or Color3.fromRGB(44, 44, 52)
+        b.BackgroundColor3 = (CFG.Mode == name) and Color3.fromRGB(70, 110, 220) or Color3.fromRGB(44, 44, 52)
     end
 end
 

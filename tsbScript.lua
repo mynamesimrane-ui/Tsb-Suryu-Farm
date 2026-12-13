@@ -1,45 +1,62 @@
-local Players    = game:GetService("Players")
-local RunService = game:GetService("RunService")
-local UIS        = game:GetService("UserInputService")
-local VIM        = game:GetService("VirtualInputManager")
-local RS         = game:GetService("ReplicatedStorage")
-local GuiService = game:GetService("GuiService")
+local Players         = game:GetService("Players")
+local RunService      = game:GetService("RunService")
+local UIS             = game:GetService("UserInputService")
+local VIM             = game:GetService("VirtualInputManager")
+local GuiService      = game:GetService("GuiService")
+local TeleportService = game:GetService("TeleportService")
+local HttpService     = game:GetService("HttpService")
 
-local lp      = Players.LocalPlayer
-local State   = { Running = false, Ult = false, UltActive = false }
+local lp = Players.LocalPlayer
+
+local State = { Running = false }
 local Hopping = false
-local guiFrame -- assigned when the GUI is built
+local Kills, Elapsed = 0, 0
+local currentTarget
+local guiFrame
+local UI = {}
 
 local CFG = {
-    Range = 500,
-    Speed = 0.01,              -- seconds between press cycles (editable in the GUI)
-    Mode  = "Behind",          -- Behind / Top / Below (selectable in the GUI)
-    M1    = true,              -- M1 click every cycle
-    Moves = {                  -- slot = cooldown in seconds. FILL: real cooldowns for the current patch
-        [Enum.KeyCode.One]   = 6,
-        [Enum.KeyCode.Two]   = 8,
-        [Enum.KeyCode.Three] = 10,
-        [Enum.KeyCode.Four]  = 12,
+    Range       = 500,
+    Speed       = 0,            -- seconds between cycles; any number, 0 = every frame
+    Mode        = "Behind",     -- Behind / Top / Below
+    Invisible   = true,         -- local-only avatar hide
+    Press = {                   -- any character: these are just hotbar slots + M1 + ult key
+        M1 = true, One = true, Two = true, Three = true, Four = true, G = true,
     },
+
+    AutoHopLow  = true,         -- hop when the server has fewer than MinPlayers
+    MinPlayers  = 5,
+    HopOnStaff  = true,
+
+    Staff = {
+        GroupId = 0,            -- FILL: TSB's group id (number in the group page URL)
+        MinRank = 1,            -- FILL: lowest group rank that counts as staff
+        UserIds = {},           -- FILL: extra user ids to treat as staff, e.g. { 12345, 67890 }
+    },
+
+    LoaderURL   = "",           -- FILL: your raw script URL, so the hub reloads + restarts after a hop
 }
 
--- where you sit relative to the target for each mode
+local KeyMap = {
+    One = Enum.KeyCode.One, Two = Enum.KeyCode.Two, Three = Enum.KeyCode.Three,
+    Four = Enum.KeyCode.Four, G = Enum.KeyCode.G,
+}
+local KeyOrder = { "One", "Two", "Three", "Four", "G" }
+
 local Modes = {
     Behind = CFrame.new(0, 0, 3.2),
     Top    = CFrame.new(0, 6, 0) * CFrame.Angles(math.rad(-90), 0, 0),  -- above, facing down
     Below  = CFrame.new(0, -6, 0) * CFrame.Angles(math.rad(90), 0, 0),  -- under, facing up
 }
 
-local Ult = {
-    Key        = Enum.KeyCode.G,   -- ult key
-    AutoTwo    = true,             -- script presses 2 itself after G
-    PressDelay = 0.4,              -- wait after G before pressing 2
-    HopDelay   = 0.12,
-    Behind     = CFrame.new(0, 0, 3),
-    VoidY      = workspace.FallenPartsDestroyHeight + 20,
-}
+-- ui hooks (filled when the UI is built)
+local function setStatus(t) if UI.status then UI.status.Text = "Status: " .. t end end
+local function updateKills()
+    if UI.kills then UI.kills.Text = "Kills: " .. Kills end
+    if UI.killsTop then UI.killsTop.Text = "Kills: " .. Kills end
+end
 
--- helpers
+-- core helpers
 local function getRoot()
     local c = lp.Character
     return c and c:FindFirstChild("HumanoidRootPart")
@@ -60,26 +77,15 @@ local function getTarget(root)
     return best
 end
 
-local function livePlayers()
-    local list = {}
-    for _, p in ipairs(Players:GetPlayers()) do
-        local c = p.Character
-        local h = c and c:FindFirstChildOfClass("Humanoid")
-        local r = c and c:FindFirstChild("HumanoidRootPart")
-        if p ~= lp and h and r and h.Health > 0 then table.insert(list, r) end
-    end
-    return list
-end
-
 local function tap(key)
     VIM:SendKeyEvent(true, key, false, game)
     VIM:SendKeyEvent(false, key, false, game)
 end
 
--- M1 at the real cursor; skipped while the mouse is over the GUI so STOP stays clickable
+-- M1 at the real cursor; skipped while the mouse is over the hub so its buttons stay clickable
 local function click()
     local m = UIS:GetMouseLocation()
-    if guiFrame then
+    if guiFrame and guiFrame.Visible then
         local g = m - GuiService:GetGuiInset()
         local p, s = guiFrame.AbsolutePosition, guiFrame.AbsoluteSize
         if g.X >= p.X and g.X <= p.X + s.X and g.Y >= p.Y and g.Y <= p.Y + s.Y then return end
@@ -88,124 +94,121 @@ local function click()
     VIM:SendMouseButtonEvent(m.X, m.Y, 0, false, game, 0)
 end
 
--- FILL: ult meter. Return true when full.
-local function ultReady()
-    local gui = lp:FindFirstChild("PlayerGui")
-    local meter = gui and gui:FindFirstChild("UltimateBar", true)   -- FILL: real name/path
-    return meter ~= nil and meter.Size.X.Scale >= 0.99               -- FILL: match how it fills
+-- kill counter: counts the death of the target you're locked on to while farming
+local watched = setmetatable({}, { __mode = "k" })
+local function watch(char)
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    if not hum or watched[hum] then return end
+    watched[hum] = true
+    hum.Died:Connect(function()
+        if State.Running and currentTarget == char then
+            Kills = Kills + 1
+            updateKills()
+        end
+    end)
 end
 
--- FILL: auto switch to Suiryu (needs your spy output)
-local function isSuiryu()
-    return lp:GetAttribute("Character") == "Suiryu"                 -- FILL: real attribute/value
-end
-
-local function ensureSuiryu()
-    if isSuiryu() then return end
-    local remote = RS:FindFirstChild("SelectCharacter", true)       -- FILL: real remote path
-    if remote then remote:FireServer("Suiryu") end                  -- FILL: real args
-    task.wait(1)
-end
-
--- ult: hop behind every player one by one, then void
-local function hopAndVoid()
+-- server hop
+local function serverHop(reason)
     if Hopping then return end
     Hopping = true
-    State.Ult = true
+    setStatus("hopping (" .. reason .. ")")
 
-    for _, hrp in ipairs(livePlayers()) do
-        local root = getRoot()
-        if not root or not State.Running then break end
-        if hrp.Parent then
-            root.CFrame = hrp.CFrame * Ult.Behind
-            root.AssemblyLinearVelocity = Vector3.zero
-            task.wait(Ult.HopDelay)
+    local picked
+    local ok, res = pcall(function()
+        local url = ("https://games.roblox.com/v1/games/%d/servers/Public?sortOrder=Desc&limit=100"):format(game.PlaceId)
+        return HttpService:JSONDecode(game:HttpGet(url))
+    end)
+    if ok and res and res.data then
+        local good, any = {}, {}
+        for _, s in ipairs(res.data) do
+            if s.id ~= game.JobId and s.playing and s.maxPlayers and s.playing < s.maxPlayers - 1 then
+                table.insert(any, s)
+                if s.playing >= CFG.MinPlayers then table.insert(good, s) end
+            end
         end
+        local pool = (#good > 0) and good or any
+        if #pool > 0 then picked = pool[math.random(1, #pool)] end
     end
 
-    local root = getRoot()
-    if root and State.Running then
-        root.CFrame = CFrame.new(root.Position.X, Ult.VoidY, root.Position.Z)
+    if not picked then
+        setStatus("no server found, retrying")
+        task.delay(8, function() Hopping = false end)
+        return
     end
 
-    -- respawn or STOP releases the lock; timeout is a safety net
-    local t0 = os.clock()
-    while Hopping and os.clock() - t0 < 10 do task.wait(0.1) end
-    State.Ult, State.UltActive, Hopping = false, false, false
-    if State.Running then ensureSuiryu() end
+    local q = queue_on_teleport or (syn and syn.queue_on_teleport) or (fluxus and fluxus.queue_on_teleport)
+    if q and CFG.LoaderURL ~= "" then
+        q(('(getgenv and getgenv() or _G).HubAutoStart = true loadstring(game:HttpGet("%s"))()'):format(CFG.LoaderURL))
+    end
+
+    TeleportService:TeleportToPlaceInstance(game.PlaceId, picked.id, lp)
+    task.delay(15, function() Hopping = false end)   -- if the teleport failed, allow another try
 end
 
--- meter full: press G, then 2, then hop
-local function runUlt()
-    State.Ult = true
-    tap(Ult.Key)
-    State.UltActive = true
-    if Ult.AutoTwo then
-        task.wait(Ult.PressDelay)
-        if not State.Running then State.Ult, State.UltActive = false, false return end
-        tap(Enum.KeyCode.Two)
-        hopAndVoid()
+-- staff detection
+local function isStaff(p)
+    if p == lp then return false end
+    if table.find(CFG.Staff.UserIds, p.UserId) then return true end
+    if CFG.Staff.GroupId ~= 0 then
+        local ok, rank = pcall(function() return p:GetRankInGroup(CFG.Staff.GroupId) end)
+        if ok and rank >= CFG.Staff.MinRank then return true end
     end
-    -- AutoTwo off: the input hook below starts the hop when you press 2 yourself
+    return false
 end
 
--- manual play: G arms the ult, 2 while armed starts the hop
-UIS.InputBegan:Connect(function(input)
-    if not State.Running then return end
-    if input.KeyCode == Ult.Key and ultReady() then
-        State.UltActive = true
-    elseif input.KeyCode == Enum.KeyCode.Two and State.UltActive and not Hopping then
-        task.spawn(hopAndVoid)
+local function checkStaff(p)
+    if isStaff(p) then
+        if UI.staff then UI.staff.Text = "Staff seen: " .. p.Name end
+        if CFG.HopOnStaff then serverHop("staff: " .. p.Name) end
     end
+end
+
+Players.PlayerAdded:Connect(function(p) task.spawn(checkStaff, p) end)
+task.spawn(function()
+    for _, p in ipairs(Players:GetPlayers()) do checkStaff(p) end
 end)
 
-lp.CharacterAdded:Connect(function()
-    State.Ult, State.UltActive, Hopping = false, false, false
-end)
-
--- follow target using the selected mode
+-- farm loops
 RunService.Heartbeat:Connect(function()
-    if not State.Running or State.Ult then return end
+    if not State.Running or Hopping then return end
     local root = getRoot()
     if not root then return end
     local t = getTarget(root)
     local thrp = t and t:FindFirstChild("HumanoidRootPart")
     if thrp then
+        if t ~= currentTarget then currentTarget = t watch(t) end
         root.CFrame = thrp.CFrame * Modes[CFG.Mode]
         root.AssemblyLinearVelocity = Vector3.zero
+    else
+        currentTarget = nil
     end
 end)
 
--- M1 + moves 1/2/3/4, paced by CFG.Speed
 task.spawn(function()
-    local nextUse = {}
     while true do
-        if State.Running and not State.Ult then
-            if CFG.M1 then click() end
-            local now = os.clock()
-            for key, cd in pairs(CFG.Moves) do
-                if now >= (nextUse[key] or 0) then
-                    tap(key)
-                    nextUse[key] = now + cd
-                end
+        if State.Running and not Hopping then
+            if CFG.Press.M1 then click() end
+            for _, name in ipairs(KeyOrder) do
+                if CFG.Press[name] then tap(KeyMap[name]) end
             end
         end
-        task.wait(CFG.Speed)
+        task.wait(CFG.Speed)    -- 0 = once per frame, no clamp
     end
 end)
 
--- auto Suiryu + auto ult (G)
+-- hop when the server is too empty
 task.spawn(function()
+    task.wait(10)
     while true do
-        if State.Running and not State.Ult then
-            ensureSuiryu()
-            if State.Running and ultReady() then runUlt() end
+        if State.Running and CFG.AutoHopLow and not Hopping and #Players:GetPlayers() < CFG.MinPlayers then
+            serverHop("server under " .. CFG.MinPlayers)
         end
-        task.wait(0.25)
+        task.wait(5)
     end
 end)
 
--- avatar invisibility (client side only)
+-- local-only avatar hide
 local function applyInvisible(char)
     for _, d in ipairs(char:GetDescendants()) do
         if d:IsA("BasePart") and d.Name ~= "HumanoidRootPart" then
@@ -219,157 +222,281 @@ local function applyInvisible(char)
 end
 
 RunService.RenderStepped:Connect(function()
-    if State.Running and lp.Character then applyInvisible(lp.Character) end
+    if State.Running and CFG.Invisible and lp.Character then applyInvisible(lp.Character) end
 end)
 
--- GUI
-local gui = Instance.new("ScreenGui")
-gui.Name = "SuiryuFarm"
-gui.ResetOnSpawn = false
-gui.DisplayOrder = 999
-gui.Parent = (gethui and gethui()) or game:GetService("CoreGui")
+-- ===================== UI =====================
+local theme = {
+    bg = Color3.fromRGB(18, 18, 24), side = Color3.fromRGB(24, 24, 32), row = Color3.fromRGB(32, 32, 42),
+    accent = Color3.fromRGB(88, 112, 255), text = Color3.fromRGB(235, 235, 242), dim = Color3.fromRGB(150, 150, 165),
+    on = Color3.fromRGB(46, 160, 90), off = Color3.fromRGB(70, 70, 82),
+}
 
-local frame = Instance.new("Frame")
-frame.Size = UDim2.fromOffset(210, 156)
-frame.Position = UDim2.new(0, 20, 0.5, -78)
-frame.BackgroundColor3 = Color3.fromRGB(24, 24, 28)
-frame.BorderSizePixel = 0
-frame.Parent = gui
-guiFrame = frame
-Instance.new("UICorner", frame).CornerRadius = UDim.new(0, 8)
+local function make(class, props, parent)
+    local o = Instance.new(class)
+    for k, v in pairs(props) do o[k] = v end
+    o.Parent = parent
+    return o
+end
+local function round(o, r) make("UICorner", { CornerRadius = UDim.new(0, r or 6) }, o) end
 
-local bar = Instance.new("Frame")
-bar.Size = UDim2.new(1, 0, 0, 28)
-bar.BackgroundColor3 = Color3.fromRGB(34, 34, 40)
-bar.BorderSizePixel = 0
-bar.Active = true
-bar.Parent = frame
-Instance.new("UICorner", bar).CornerRadius = UDim.new(0, 8)
+local gui = make("ScreenGui", { Name = "TSBHub", ResetOnSpawn = false, DisplayOrder = 999 },
+    (gethui and gethui()) or game:GetService("CoreGui"))
 
-local title = Instance.new("TextLabel")
-title.Size = UDim2.fromScale(1, 1)
-title.BackgroundTransparency = 1
-title.Text = "Suiryu Farm  (drag)"
-title.TextColor3 = Color3.fromRGB(235, 235, 240)
-title.Font = Enum.Font.GothamBold
-title.TextSize = 13
-title.Parent = bar
+local main = make("Frame", {
+    Size = UDim2.fromOffset(500, 320), Position = UDim2.new(0.5, -250, 0.5, -160),
+    BackgroundColor3 = theme.bg, BorderSizePixel = 0,
+}, gui)
+round(main, 10)
+guiFrame = main
 
--- mode selector: Behind / Top / Below
-local modeNames = { "Behind", "Top", "Below" }
-local modeButtons = {}
-local function refreshModes()
-    for name, b in pairs(modeButtons) do
-        b.BackgroundColor3 = (CFG.Mode == name) and Color3.fromRGB(70, 110, 220) or Color3.fromRGB(44, 44, 52)
+local top = make("Frame", {
+    Size = UDim2.new(1, 0, 0, 34), BackgroundColor3 = theme.side, BorderSizePixel = 0, Active = true,
+}, main)
+round(top, 10)
+make("TextLabel", {
+    Size = UDim2.new(0.5, 0, 1, 0), Position = UDim2.fromOffset(12, 0), BackgroundTransparency = 1,
+    Text = "TSB Hub", TextColor3 = theme.text, Font = Enum.Font.GothamBold, TextSize = 14,
+    TextXAlignment = Enum.TextXAlignment.Left,
+}, top)
+UI.killsTop = make("TextLabel", {
+    Size = UDim2.fromOffset(100, 34), Position = UDim2.new(1, -150, 0, 0), BackgroundTransparency = 1,
+    Text = "Kills: 0", TextColor3 = theme.accent, Font = Enum.Font.GothamBold, TextSize = 12,
+    TextXAlignment = Enum.TextXAlignment.Right,
+}, top)
+local minBtn = make("TextButton", {
+    Size = UDim2.fromOffset(28, 22), Position = UDim2.new(1, -36, 0, 6), BackgroundColor3 = theme.row,
+    Text = "-", TextColor3 = theme.text, Font = Enum.Font.GothamBold, TextSize = 14, AutoButtonColor = false,
+}, top)
+round(minBtn, 5)
+
+local body = make("Frame", {
+    Size = UDim2.new(1, 0, 1, -34), Position = UDim2.fromOffset(0, 34), BackgroundTransparency = 1,
+}, main)
+local side = make("Frame", {
+    Size = UDim2.new(0, 110, 1, 0), BackgroundColor3 = theme.side, BorderSizePixel = 0,
+}, body)
+make("UIListLayout", { Padding = UDim.new(0, 4) }, side)
+make("UIPadding", { PaddingTop = UDim.new(0, 8), PaddingLeft = UDim.new(0, 8), PaddingRight = UDim.new(0, 8) }, side)
+local content = make("Frame", {
+    Size = UDim2.new(1, -110, 1, 0), Position = UDim2.fromOffset(110, 0), BackgroundTransparency = 1,
+}, body)
+
+minBtn.MouseButton1Click:Connect(function()
+    body.Visible = not body.Visible
+    main.Size = body.Visible and UDim2.fromOffset(500, 320) or UDim2.fromOffset(500, 34)
+end)
+
+local pages, tabBtns = {}, {}
+local function showPage(name)
+    for n, p in pairs(pages) do p.Visible = (n == name) end
+    for n, b in pairs(tabBtns) do b.BackgroundColor3 = (n == name) and theme.accent or theme.row end
+end
+
+local function newPage(name)
+    local b = make("TextButton", {
+        Size = UDim2.new(1, 0, 0, 28), BackgroundColor3 = theme.row, Text = name, TextColor3 = theme.text,
+        Font = Enum.Font.GothamBold, TextSize = 12, AutoButtonColor = false,
+    }, side)
+    round(b, 6)
+    local p = make("ScrollingFrame", {
+        Size = UDim2.new(1, -16, 1, -16), Position = UDim2.fromOffset(8, 8), BackgroundTransparency = 1,
+        BorderSizePixel = 0, ScrollBarThickness = 3, CanvasSize = UDim2.new(),
+        AutomaticCanvasSize = Enum.AutomaticSize.Y, Visible = false,
+    }, content)
+    make("UIListLayout", { Padding = UDim.new(0, 6) }, p)
+    pages[name], tabBtns[name] = p, b
+    b.MouseButton1Click:Connect(function() showPage(name) end)
+    return p
+end
+
+local function row(page, h)
+    local r = make("Frame", { Size = UDim2.new(1, -6, 0, h or 34), BackgroundColor3 = theme.row, BorderSizePixel = 0 }, page)
+    round(r, 6)
+    return r
+end
+
+local function rowLabel(r, text, reserve)
+    return make("TextLabel", {
+        Size = UDim2.new(1, -(reserve or 120), 1, 0), Position = UDim2.fromOffset(10, 0), BackgroundTransparency = 1,
+        Text = text, TextColor3 = theme.text, Font = Enum.Font.Gotham, TextSize = 12,
+        TextXAlignment = Enum.TextXAlignment.Left,
+    }, r)
+end
+
+local function addToggle(page, text, default, cb)
+    local r = row(page)
+    rowLabel(r, text)
+    local sw = make("TextButton", {
+        Size = UDim2.fromOffset(40, 20), Position = UDim2.new(1, -50, 0.5, -10), Text = "", AutoButtonColor = false,
+    }, r)
+    round(sw, 10)
+    local knob = make("Frame", { Size = UDim2.fromOffset(16, 16), BackgroundColor3 = Color3.new(1, 1, 1), BorderSizePixel = 0 }, sw)
+    round(knob, 8)
+    local state = default
+    local function set(v, silent)
+        state = v
+        sw.BackgroundColor3 = v and theme.on or theme.off
+        knob.Position = v and UDim2.fromOffset(22, 2) or UDim2.fromOffset(2, 2)
+        if not silent then cb(v) end
     end
+    sw.MouseButton1Click:Connect(function() set(not state) end)
+    set(default, true)
+    return set
 end
 
-for i, name in ipairs(modeNames) do
-    local b = Instance.new("TextButton")
-    b.Size = UDim2.fromOffset(60, 24)
-    b.Position = UDim2.fromOffset(10 + (i - 1) * 64, 36)
-    b.TextColor3 = Color3.new(1, 1, 1)
-    b.Font = Enum.Font.GothamBold
-    b.TextSize = 12
-    b.Text = name
-    b.Parent = frame
-    Instance.new("UICorner", b).CornerRadius = UDim.new(0, 5)
-    b.MouseButton1Click:Connect(function()
-        CFG.Mode = name
-        refreshModes()
-    end)
-    modeButtons[name] = b
+local function addBox(page, text, default, cb)
+    local r = row(page)
+    rowLabel(r, text)
+    local tb = make("TextBox", {
+        Size = UDim2.fromOffset(100, 22), Position = UDim2.new(1, -110, 0.5, -11), BackgroundColor3 = theme.bg,
+        TextColor3 = theme.text, Text = tostring(default), ClearTextOnFocus = false, Font = Enum.Font.Gotham, TextSize = 12,
+    }, r)
+    round(tb, 5)
+    tb.FocusLost:Connect(function() tb.Text = tostring(cb(tb.Text)) end)
 end
-refreshModes()
 
--- speed textbox
-local speedLabel = Instance.new("TextLabel")
-speedLabel.Size = UDim2.fromOffset(80, 24)
-speedLabel.Position = UDim2.fromOffset(10, 68)
-speedLabel.BackgroundTransparency = 1
-speedLabel.Text = "Speed (sec)"
-speedLabel.TextColor3 = Color3.fromRGB(200, 200, 210)
-speedLabel.Font = Enum.Font.Gotham
-speedLabel.TextSize = 12
-speedLabel.TextXAlignment = Enum.TextXAlignment.Left
-speedLabel.Parent = frame
+local function addSelect(page, text, opts, default, cb)
+    local r = row(page)
+    rowLabel(r, text, 200)
+    local holder = make("Frame", {
+        Size = UDim2.fromOffset(186, 22), Position = UDim2.new(1, -192, 0.5, -11), BackgroundTransparency = 1,
+    }, r)
+    make("UIListLayout", { FillDirection = Enum.FillDirection.Horizontal, Padding = UDim.new(0, 4) }, holder)
+    local btns = {}
+    local function refresh(sel)
+        for n, b in pairs(btns) do b.BackgroundColor3 = (n == sel) and theme.accent or theme.bg end
+    end
+    for _, o in ipairs(opts) do
+        local b = make("TextButton", {
+            Size = UDim2.fromOffset(58, 22), BackgroundColor3 = theme.bg, Text = o, TextColor3 = theme.text,
+            Font = Enum.Font.GothamBold, TextSize = 11, AutoButtonColor = false,
+        }, holder)
+        round(b, 5)
+        b.MouseButton1Click:Connect(function() refresh(o) cb(o) end)
+        btns[o] = b
+    end
+    refresh(default)
+end
 
-local speedBox = Instance.new("TextBox")
-speedBox.Size = UDim2.fromOffset(100, 24)
-speedBox.Position = UDim2.fromOffset(100, 68)
-speedBox.BackgroundColor3 = Color3.fromRGB(44, 44, 52)
-speedBox.TextColor3 = Color3.new(1, 1, 1)
-speedBox.PlaceholderText = "0.01"
-speedBox.Text = tostring(CFG.Speed)
-speedBox.ClearTextOnFocus = false
-speedBox.Font = Enum.Font.Gotham
-speedBox.TextSize = 12
-speedBox.Parent = frame
-Instance.new("UICorner", speedBox).CornerRadius = UDim.new(0, 5)
+local function addButton(page, text, cb)
+    local b = make("TextButton", {
+        Size = UDim2.new(1, -6, 0, 32), BackgroundColor3 = theme.accent, Text = text, TextColor3 = Color3.new(1, 1, 1),
+        Font = Enum.Font.GothamBold, TextSize = 13, AutoButtonColor = false,
+    }, page)
+    round(b, 6)
+    b.MouseButton1Click:Connect(cb)
+end
 
-speedBox.FocusLost:Connect(function()
-    local n = tonumber(speedBox.Text)
-    if n then CFG.Speed = math.clamp(n, 0.001, 5) end
-    speedBox.Text = tostring(CFG.Speed)
+local function addLabel(page, text)
+    local r = row(page, 26)
+    return make("TextLabel", {
+        Size = UDim2.new(1, -20, 1, 0), Position = UDim2.fromOffset(10, 0), BackgroundTransparency = 1,
+        Text = text, TextColor3 = theme.dim, Font = Enum.Font.Gotham, TextSize = 12,
+        TextXAlignment = Enum.TextXAlignment.Left,
+    }, r)
+end
+
+local function num(text, fallback, minV)
+    local n = tonumber(text)
+    if n and n == n then return math.max(n, minV or -math.huge) end
+    return fallback
+end
+
+-- pages
+local pFarm   = newPage("Farm")
+local pCombat = newPage("Combat")
+local pServer = newPage("Server")
+local pInfo   = newPage("Info")
+
+local farmSet
+local function setRunning(on, fromUI)
+    State.Running = on
+    if not on then currentTarget = nil end
+    setStatus(on and "farming" or "idle")
+    if not fromUI and farmSet then farmSet(on, true) end
+end
+
+-- Farm
+farmSet = addToggle(pFarm, "Auto Farm", false, function(v) setRunning(v, true) end)
+addSelect(pFarm, "Position", { "Behind", "Top", "Below" }, CFG.Mode, function(v) CFG.Mode = v end)
+addBox(pFarm, "Range (studs)", CFG.Range, function(t) CFG.Range = num(t, CFG.Range, 1) return CFG.Range end)
+addBox(pFarm, "Speed (sec)", CFG.Speed, function(t) CFG.Speed = num(t, CFG.Speed, 0) return CFG.Speed end)
+UI.kills  = addLabel(pFarm, "Kills: 0")
+UI.time   = addLabel(pFarm, "Time: 00:00   |   Kills/hr: 0")
+UI.status = addLabel(pFarm, "Status: idle")
+
+-- Combat (works with any character: these are just slots and keys)
+addToggle(pCombat, "M1", CFG.Press.M1, function(v) CFG.Press.M1 = v end)
+addToggle(pCombat, "Move 1", CFG.Press.One, function(v) CFG.Press.One = v end)
+addToggle(pCombat, "Move 2", CFG.Press.Two, function(v) CFG.Press.Two = v end)
+addToggle(pCombat, "Move 3", CFG.Press.Three, function(v) CFG.Press.Three = v end)
+addToggle(pCombat, "Move 4", CFG.Press.Four, function(v) CFG.Press.Four = v end)
+addToggle(pCombat, "Spam G (ult)", CFG.Press.G, function(v) CFG.Press.G = v end)
+addToggle(pCombat, "Hide my avatar (local)", CFG.Invisible, function(v) CFG.Invisible = v end)
+
+-- Server
+addToggle(pServer, "Hop when staff joins", CFG.HopOnStaff, function(v) CFG.HopOnStaff = v end)
+addToggle(pServer, "Hop if server is small", CFG.AutoHopLow, function(v) CFG.AutoHopLow = v end)
+addBox(pServer, "Min players", CFG.MinPlayers, function(t)
+    CFG.MinPlayers = math.floor(num(t, CFG.MinPlayers, 1))
+    return CFG.MinPlayers
 end)
+UI.players = addLabel(pServer, "Players: " .. #Players:GetPlayers())
+UI.staff   = addLabel(pServer, "Staff seen: none")
+addButton(pServer, "Hop to another server now", function() serverHop("manual") end)
 
-local btn = Instance.new("TextButton")
-btn.Size = UDim2.new(1, -20, 0, 32)
-btn.Position = UDim2.fromOffset(10, 100)
-btn.BackgroundColor3 = Color3.fromRGB(46, 160, 90)
-btn.TextColor3 = Color3.new(1, 1, 1)
-btn.Font = Enum.Font.GothamBold
-btn.TextSize = 14
-btn.Text = "START"
-btn.Parent = frame
-Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 6)
+-- Info
+addLabel(pInfo, "RightControl: start / stop farm")
+addLabel(pInfo, "RightShift: hide / show hub")
+addLabel(pInfo, "Works with any TSB character")
+addLabel(pInfo, "Kills = deaths of your locked target")
 
-local status = Instance.new("TextLabel")
-status.Size = UDim2.new(1, 0, 0, 16)
-status.Position = UDim2.fromOffset(0, 136)
-status.BackgroundTransparency = 1
-status.Text = "idle"
-status.TextColor3 = Color3.fromRGB(150, 150, 160)
-status.Font = Enum.Font.Gotham
-status.TextSize = 11
-status.Parent = frame
+showPage("Farm")
 
 -- drag (mouse + touch)
 local dragging, dragStart, startPos
-bar.InputBegan:Connect(function(input)
-    if input.UserInputType == Enum.UserInputType.MouseButton1
-       or input.UserInputType == Enum.UserInputType.Touch then
-        dragging, dragStart, startPos = true, input.Position, frame.Position
+top.InputBegan:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+        dragging, dragStart, startPos = true, input.Position, main.Position
         input.Changed:Connect(function()
             if input.UserInputState == Enum.UserInputState.End then dragging = false end
         end)
     end
 end)
-
 UIS.InputChanged:Connect(function(input)
     if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement
                   or input.UserInputType == Enum.UserInputType.Touch) then
         local d = input.Position - dragStart
-        frame.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + d.X,
-                                   startPos.Y.Scale, startPos.Y.Offset + d.Y)
+        main.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + d.X, startPos.Y.Scale, startPos.Y.Offset + d.Y)
     end
 end)
 
-local function setRunning(on)
-    State.Running = on
-    if not on then
-        State.Ult, State.UltActive, Hopping = false, false, false
-    end
-    btn.Text = on and "STOP" or "START"
-    btn.BackgroundColor3 = on and Color3.fromRGB(190, 60, 60) or Color3.fromRGB(46, 160, 90)
-end
-
-btn.MouseButton1Click:Connect(function() setRunning(not State.Running) end)
+-- hotkeys
 UIS.InputBegan:Connect(function(i, gp)
-    if not gp and i.KeyCode == Enum.KeyCode.RightControl then setRunning(not State.Running) end
+    if gp then return end
+    if i.KeyCode == Enum.KeyCode.RightControl then setRunning(not State.Running)
+    elseif i.KeyCode == Enum.KeyCode.RightShift then main.Visible = not main.Visible end
 end)
 
-RunService.Heartbeat:Connect(function()
-    status.Text = not State.Running and "idle"
-        or (State.Ult and "ult" or ("farming - " .. CFG.Mode))
+-- stats refresh
+task.spawn(function()
+    while true do
+        if State.Running then Elapsed = Elapsed + 1 end
+        local m, s = math.floor(Elapsed / 60), Elapsed % 60
+        local perHr = Elapsed > 0 and math.floor(Kills / (Elapsed / 3600)) or 0
+        if UI.time then UI.time.Text = ("Time: %02d:%02d   |   Kills/hr: %d"):format(m, s, perHr) end
+        if UI.players then UI.players.Text = "Players: " .. #Players:GetPlayers() end
+        task.wait(1)
+    end
 end)
+
+-- resume after a server hop
+local env = (getgenv and getgenv()) or _G
+if env.HubAutoStart then
+    env.HubAutoStart = nil
+    task.delay(6, function()
+        setRunning(true)
+        farmSet(true, true)
+    end)
+end
